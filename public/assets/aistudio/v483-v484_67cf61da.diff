@@ -1,0 +1,20 @@
+36c36
+<  function flush(){clearTimeout(tmr);tmr=0;try{var s=JSON.stringify({v:1,d:D});R.setItem(KEY,s);return R.getItem(KEY)===s}catch(e){return false}}
+---
+>  function flush(){clearTimeout(tmr);tmr=0;try{var s=JSON.stringify({v:1,d:D});R.setItem(KEY,s);return R.getItem(KEY)===s}catch(e){if(!flush.warned){flush.warned=1;console.error('[store] تعذّر الحفظ (الذاكرة ممتلئة؟)',e)}return false}}
+69c69
+< <script id="v30dbg">window.__W=[];(function(){const push=(k,a)=>{try{__W.push(k+': '+[].map.call(a,x=>x&&x.message?x.name+' '+x.message:String(x)).join(' ').slice(0,150));if(__W.length>5)__W.shift()}catch(e){}};['warn','error'].forEach(k=>{const o=console[k];console[k]=function(){push(k,arguments);return o.apply(console,arguments)}});window.addEventListener('error',e=>push('err',[e.message]));window.addEventListener('unhandledrejection',e=>push('rej',[e.reason]))})()</script>
+---
+> <script id="v30dbg">window.__W=[];/[?&]debug=1/.test(location.search)&&(function(){const push=(k,a)=>{try{__W.push(k+': '+[].map.call(a,x=>x&&x.message?x.name+' '+x.message:String(x)).join(' ').slice(0,150));if(__W.length>5)__W.shift()}catch(e){}};['warn','error'].forEach(k=>{const o=console[k];console[k]=function(){push(k,arguments);return o.apply(console,arguments)}});window.addEventListener('error',e=>push('err',[e.message]));window.addEventListener('unhandledrejection',e=>push('rej',[e.reason]))})()</script>
+72c72
+< <title>أبو صنج — استوديو V483</title>
+---
+> <title>أبو صنج — استوديو V484</title>
+1238,1239c1238,1239
+< $('usave').onclick=()=>{const n=$('uname').value.trim();if(!n)return say('اكتب اسماً للصوت أولاً');const o={};SK.forEach(k=>o[k]=P[k]);US[n]=o;$('uname').value='';renderUS();chg();say('تم حفظ الصوت: '+n)};
+< $('udel').onclick=()=>{const n=$('upsel').value;if(n){delete US[n];renderUS();chg();say('تم الحذف')}};
+---
+> $('usave').onclick=()=>{const n=$('uname').value.trim();if(!n)return say('اكتب اسماً للصوت أولاً');const o={};SK.forEach(k=>o[k]=P[k]);US[n]=o;$('uname').value='';renderUS();chg();window.persist&&persist();window.AbuStore&&AbuStore.flush();say('تم حفظ الصوت: '+n)};
+> $('udel').onclick=()=>{const n=$('upsel').value;if(n){delete US[n];renderUS();chg();window.persist&&persist();window.AbuStore&&AbuStore.flush();say('تم الحذف')}};
+6986a6987
+> addEventListener('pagehide',function(){try{var a=document.getElementById('kb'),b=document.getElementById('pads');if(a&&b&&a.children.length&&b.children.length)localStorage.removeItem('abu_boot')}catch(e){/* التخزين غير متاح */}});

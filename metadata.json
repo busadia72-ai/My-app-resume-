@@ -1,0 +1,6 @@
+{
+  "name": "AURA Studio",
+  "description": "Low-latency native Android synthesizer, SF2/WAV sampler, MPE Arabic Maqam pads, Dub Brain sequencer, and AudioWorklet exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">AURA Studio</string>
+    <string name="nav_play">الأداء</string>
+    <string name="nav_sampler">السامبلر</string>
+    <string name="nav_riddim">الإيقاع</string>
+    <string name="nav_fx">المؤثرات</string>
+    <string name="action_hold">تثبيت Hold</string>
+    <string name="action_panic">إيقاف الكل</string>
+    <string name="action_load_sf2_a">تحميل SF2 A</string>
+    <string name="action_load_sf2_b">تحميل SF2 B</string>
+    <string name="action_load_wav">تحميل WAV</string>
+    <string name="action_extract_wt">استخراج Wavetable</string>
+    <string name="action_record">تسجيل 24-bit</string>
+    <string name="action_stop">إيقاف</string>
+    <string name="action_export_wav">تصدير WAV</string>
+    <string name="action_export_html">نسخة HTML AudioWorklet</string>
+</resources>

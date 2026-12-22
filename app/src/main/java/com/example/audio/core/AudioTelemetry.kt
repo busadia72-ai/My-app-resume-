@@ -1,0 +1,31 @@
+package com.example.audio.core
+
+data class AudioTelemetry(
+    val isRunning: Boolean = false,
+    val isIdleSleeping: Boolean = false,
+    val isLowLatencyMode: Boolean = false,
+    val keepAudioHot: Boolean = true,
+    val sampleRate: Int = 48000,
+    val bufferFrames: Int = 128,
+    val trackBufferFrames: Int = 256,
+    val estimatedLatencyMs: Float = 5.3f,
+    val measuredPipelineLatencyMs: Float = 0f,
+    val syncCompensationMs: Float = 0f,
+    val outputRouteLabel: String = "سماعة الجهاز",
+    val isBluetoothOutput: Boolean = false,
+    val underrunCount: Int = 0,
+    val cpuLoadPercent: Float = 0f,
+    val activeVoices: Int = 0,
+    val maxVoices: Int = 24,
+    val voiceStealsCount: Long = 0L,
+    val peakLeft: Float = 0f,
+    val peakRight: Float = 0f,
+    val ramUsedMb: Float = 0f,
+    val sf2CacheLimitMb: Int = 64,
+    val currentDrumStep: Int = -1,
+    val currentDubStep: Int = -1,
+    val totalSteps: Int = 16,
+    val midiDeviceName: String? = null,
+    val isRecording: Boolean = false,
+    val recordingSeconds: Float = 0f
+)
