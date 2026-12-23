@@ -359,18 +359,51 @@ class AuraBusProcessor extends AudioWorkletProcessor {
     this.crushCounter = 0;
     this.holdL = 0;
     this.holdR = 0;
-    this.recBuffersL = [];
-    this.recBuffersR = [];
+    this.dcX1L = 0; this.dcY1L = 0;
+    this.dcX1R = 0; this.dcY1R = 0;
+    this.chunkSize = 4096;
+    this.recBufL = new Float32Array(this.chunkSize);
+    this.recBufR = new Float32Array(this.chunkSize);
+    this.recPos = 0;
+    this.recState = 'idle';
+    this.recFade = 0;
+    this.recFadeStepIn = 1 / Math.max(64, Math.round(sampleRate * 0.006));
+    this.recFadeStepOut = 1 / Math.max(64, Math.round(sampleRate * 0.010));
     this.port.onmessage = (e) => {
-      if (e.data && e.data.cmd === 'flush') {
-        this.port.postMessage({ cmd: 'audioData', l: this.recBuffersL, r: this.recBuffersR });
-        this.recBuffersL = [];
-        this.recBuffersR = [];
-      } else if (e.data && e.data.cmd === 'clear') {
-        this.recBuffersL = [];
-        this.recBuffersR = [];
+      const cmd = e.data && e.data.cmd;
+      if (cmd === 'start') {
+        this.recPos = 0;
+        this.recFade = 0;
+        this.recState = 'active';
+      } else if (cmd === 'stop' || cmd === 'flush') {
+        if (this.recState === 'active') {
+          this.recState = 'fadingOut';
+        } else if (this.recState === 'idle') {
+          this._flushChunk(true);
+        }
+      } else if (cmd === 'clear') {
+        this.recPos = 0;
+        this.recFade = 0;
+        this.recState = 'idle';
       }
     };
+  }
+  _flushChunk(isDone) {
+    if (this.recPos > 0) {
+      const outL = this.recBufL.subarray(0, this.recPos);
+      const outR = this.recBufR.subarray(0, this.recPos);
+      const sendL = this.recPos === this.chunkSize ? this.recBufL : new Float32Array(outL);
+      const sendR = this.recPos === this.chunkSize ? this.recBufR : new Float32Array(outR);
+      this.port.postMessage({ cmd: 'chunk', l: sendL, r: sendR }, [sendL.buffer, sendR.buffer]);
+      if (this.recPos === this.chunkSize) {
+        this.recBufL = new Float32Array(this.chunkSize);
+        this.recBufR = new Float32Array(this.chunkSize);
+      }
+      this.recPos = 0;
+    }
+    if (isDone) {
+      this.port.postMessage({ cmd: 'done' });
+    }
   }
   fastTanh(x) {
     if (x < -3) return -1;
@@ -395,16 +428,26 @@ class AuraBusProcessor extends AudioWorkletProcessor {
     const stepHold = 1 + crushAmt * 14;
     const levels = Math.pow(2, 12 - crushAmt * 8.5);
     const invLevels = 1 / levels;
-    const isRec = parameters.recording[0] > 0.5;
+    const paramRec = parameters.recording[0] > 0.5;
+
+    if (paramRec && this.recState === 'idle') {
+      this.recPos = 0;
+      this.recFade = 0;
+      this.recState = 'active';
+    } else if (!paramRec && this.recState === 'active') {
+      this.recState = 'fadingOut';
+    }
 
     for (let i = 0; i < inL.length; i++) {
       let l = inL[i];
       let r = inR[i];
+      if (!Number.isFinite(l)) l = 0;
+      if (!Number.isFinite(r)) r = 0;
       if (gateOn) {
         const pk = Math.max(Math.abs(l), Math.abs(r));
         this.gateEnv = pk > this.gateEnv ? 0.99 * this.gateEnv + 0.01 * pk : 0.999 * this.gateEnv + 0.001 * pk;
         const target = this.gateEnv >= threshLin ? 1 : (this.gateEnv <= threshLin * 0.7 ? 0 : this.gateGain);
-        this.gateGain += (target - this.gateGain) * 0.01;
+        this.gateGain += (target - this.gateGain) * 0.006;
         l *= this.gateGain;
         r *= this.gateGain;
       }
@@ -418,12 +461,30 @@ class AuraBusProcessor extends AudioWorkletProcessor {
         l = this.holdL;
         r = this.holdR;
       }
-      outL[i] = this.fastTanh(l * drive) * driveComp * 0.95;
-      outR[i] = this.fastTanh(r * drive) * driveComp * 0.95;
-    }
-    if (isRec) {
-      this.recBuffersL.push(new Float32Array(outL));
-      this.recBuffersR.push(new Float32Array(outR));
+      let ol = this.fastTanh(l * drive) * driveComp * 0.95;
+      let or = this.fastTanh(r * drive) * driveComp * 0.95;
+      const yL = ol - this.dcX1L + 0.9992 * this.dcY1L; this.dcX1L = ol; this.dcY1L = yL;
+      const yR = or - this.dcX1R + 0.9992 * this.dcY1R; this.dcX1R = or; this.dcY1R = yR;
+      outL[i] = yL;
+      outR[i] = yR;
+
+      if (this.recState !== 'idle') {
+        if (this.recState === 'active') {
+          this.recFade = Math.min(1, this.recFade + this.recFadeStepIn);
+        } else if (this.recState === 'fadingOut') {
+          this.recFade = Math.max(0, this.recFade - this.recFadeStepOut);
+        }
+        this.recBufL[this.recPos] = yL * this.recFade;
+        this.recBufR[this.recPos] = yR * this.recFade;
+        this.recPos++;
+        if (this.recPos >= this.chunkSize) {
+          this._flushChunk(false);
+        }
+        if (this.recState === 'fadingOut' && this.recFade <= 0) {
+          this._flushChunk(true);
+          this.recState = 'idle';
+        }
+      }
     }
     return true;
   }
@@ -1506,12 +1567,27 @@ function encodeWav24(chunksL, chunksR, sr) {
   dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 2, true);
   dv.setUint32(24, sr, true); dv.setUint32(28, sr * 6, true); dv.setUint16(32, 6, true); dv.setUint16(34, 24, true);
   ws(36, 'data'); dv.setUint32(40, total * 6, true);
-  let p = 44;
+  const fadeIn = Math.min(total, Math.max(64, Math.round(sr * 0.006)));
+  const fadeOut = Math.min(total, Math.max(128, Math.round(sr * 0.012)));
+  let dcX1L = 0, dcY1L = 0, dcX1R = 0, dcY1R = 0;
+  let p = 44, idx = 0;
   for (let c = 0; c < chunksL.length; c++) {
     const l = chunksL[c], r = chunksR[c] || chunksL[c];
-    for (let i = 0; i < l.length; i++) {
-      const li = Math.round(Math.max(-1, Math.min(1, l[i])) * 8388607);
-      const ri = Math.round(Math.max(-1, Math.min(1, r[i])) * 8388607);
+    for (let i = 0; i < l.length; i++, idx++) {
+      let lv = Number.isFinite(l[i]) ? l[i] : 0;
+      let rv = Number.isFinite(r[i]) ? r[i] : 0;
+      // 1-pole DC blocker prevents waveshaper/drive offset clicks
+      const yl = lv - dcX1L + 0.9992 * dcY1L; dcX1L = lv; dcY1L = yl;
+      const yr = rv - dcX1R + 0.9992 * dcY1R; dcX1R = rv; dcY1R = yr;
+      // Raised-cosine fade-in / fade-out prevents start/end boundary pops
+      let g = 1;
+      if (idx < fadeIn) g = 0.5 - 0.5 * Math.cos((idx / fadeIn) * Math.PI);
+      const rem = total - 1 - idx;
+      if (rem < fadeOut) g *= 0.5 - 0.5 * Math.cos((rem / fadeOut) * Math.PI);
+      const dL = (Math.random() - Math.random()) * 0.5;
+      const dR = (Math.random() - Math.random()) * 0.5;
+      const li = Math.max(-8388607, Math.min(8388607, Math.round(Math.max(-1, Math.min(1, yl * g)) * 8388607 + dL)));
+      const ri = Math.max(-8388607, Math.min(8388607, Math.round(Math.max(-1, Math.min(1, yr * g)) * 8388607 + dR)));
       dv.setUint8(p++, li & 255); dv.setUint8(p++, (li >> 8) & 255); dv.setUint8(p++, (li >> 16) & 255);
       dv.setUint8(p++, ri & 255); dv.setUint8(p++, (ri >> 8) & 255); dv.setUint8(p++, (ri >> 16) & 255);
     }
@@ -2112,28 +2188,45 @@ window.addEventListener('DOMContentLoaded', () => {
     listUserPresets: () => Object.keys(KronosStore.get().userPresets || {})
   };
 
-  // 24-bit WAV Recording (Zero-latency parallel capture!)
+  // 24-bit WAV Recording (Click-free pooled AudioWorklet streaming + fade-in/out + DC blocker)
   const btnRec = document.getElementById('btn_record'), btnStop = document.getElementById('btn_record_stop'), btnDl = document.getElementById('btn_record_download');
-  let lastBlob = null, tapProc = null, tapMute = null;
+  let lastBlob = null, lastPlayerUrl = null, tapProc = null, tapMute = null;
   const finishBlob = (lChunks, rChunks) => {
     lastBlob = encodeWav24(lChunks, rChunks, app.ctx.sampleRate);
     if (lastBlob) {
       const player = document.getElementById('record_player');
-      player.src = URL.createObjectURL(lastBlob); player.style.display = 'block';
+      if (lastPlayerUrl) { try { URL.revokeObjectURL(lastPlayerUrl); } catch (_) {} }
+      lastPlayerUrl = URL.createObjectURL(lastBlob);
+      player.src = lastPlayerUrl; player.style.display = 'block';
       btnDl.disabled = false;
-      document.getElementById('record_status').textContent = `جاهز: ${(lastBlob.size / 1024).toFixed(1)} KB (24-bit WAV)`;
+      document.getElementById('record_status').textContent = `جاهز: ${(lastBlob.size / 1024).toFixed(1)} KB (24-bit WAV — بدون طقطقة)`;
     } else {
       document.getElementById('record_status').textContent = 'لم يتم تسجيل صوت';
     }
   };
   btnRec.onclick = async () => {
     await app.ensureReady();
+    app.recChunksL = []; app.recChunksR = [];
     if (app.workletNode) {
-      app.workletNode.port.onmessage = e => { if (e.data.cmd === 'audioData') finishBlob(e.data.l, e.data.r); };
-      app.workletNode.port.postMessage({ cmd: 'clear' });
+      app.workletNode.port.onmessage = e => {
+        const d = e.data;
+        if (!d) return;
+        if (d.cmd === 'chunk') {
+          app.recChunksL.push(d.l);
+          app.recChunksR.push(d.r);
+        } else if (d.cmd === 'done') {
+          finishBlob(app.recChunksL, app.recChunksR);
+          app.recChunksL = []; app.recChunksR = [];
+          btnRec.disabled = false; btnStop.disabled = true;
+        } else if (d.cmd === 'audioData') {
+          finishBlob(d.l, d.r);
+          btnRec.disabled = false; btnStop.disabled = true;
+        }
+      };
+      app.workletNode.port.postMessage({ cmd: 'start' });
       app.workletNode.parameters.get('recording').value = 1;
     } else {
-      app.recChunksL = []; app.recChunksR = []; app.isRec = true;
+      app.isRec = true;
       tapProc = app.ctx.createScriptProcessor(2048, 2, 2);
       tapMute = app.ctx.createGain(); tapMute.gain.value = 0;
       tapProc.onaudioprocess = ev => {
@@ -2144,19 +2237,22 @@ window.addEventListener('DOMContentLoaded', () => {
       app.limiter.connect(tapProc); tapProc.connect(tapMute); tapMute.connect(app.ctx.destination);
     }
     btnRec.disabled = true; btnStop.disabled = false; btnDl.disabled = true;
-    document.getElementById('record_status').textContent = 'جاري التسجيل 24-bit...';
+    document.getElementById('record_status').textContent = 'جاري التسجيل 24-bit (عزل الطقطقة مفعّل)...';
   };
   btnStop.onclick = () => {
+    btnStop.disabled = true;
     if (app.workletNode) {
+      document.getElementById('record_status').textContent = 'جاري إنهاء التسجيل وتنعيم الحواف...';
       app.workletNode.parameters.get('recording').value = 0;
-      app.workletNode.port.postMessage({ cmd: 'flush' });
+      app.workletNode.port.postMessage({ cmd: 'stop' });
     } else {
       app.isRec = false;
       try { if (tapProc) { app.limiter.disconnect(tapProc); tapProc.disconnect(); } if (tapMute) tapMute.disconnect(); } catch (_) {}
       tapProc = null; tapMute = null;
       finishBlob(app.recChunksL, app.recChunksR);
+      app.recChunksL = []; app.recChunksR = [];
+      btnRec.disabled = false;
     }
-    btnRec.disabled = false; btnStop.disabled = true;
   };
   btnDl.onclick = async () => {
     if (!lastBlob) return;
@@ -2168,7 +2264,9 @@ window.addEventListener('DOMContentLoaded', () => {
       document.getElementById('record_status').textContent = msg;
       return;
     }
-    const a = document.createElement('a'); a.href = URL.createObjectURL(lastBlob); a.download = fname; a.click();
+    const url = URL.createObjectURL(lastBlob);
+    const a = document.createElement('a'); a.href = url; a.download = fname; a.click();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
   };
 
   document.getElementById('in_master').oninput = e => {

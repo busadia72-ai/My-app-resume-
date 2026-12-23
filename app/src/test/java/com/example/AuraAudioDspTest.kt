@@ -508,4 +508,34 @@ class AuraAudioDspTest {
         assertTrue("Matrix target 2 should modulate MOD-7 index", params.mod7Index != initialMod7)
         assertTrue("Matrix target 3 should modulate EP-1 tine", params.ep1Tine != initialEp1)
     }
+
+    @Test
+    fun `wav24 exporter fades start and end frames smoothly to prevent clicks`() = kotlinx.coroutines.runBlocking {
+        val sr = 48000
+        val ring = com.example.audio.core.StereoFloatRingBuffer(16384)
+        val tmpFile = java.io.File.createTempFile("aura_declick_", ".wav")
+        try {
+            val exporter = Wav24Exporter(ring, this)
+            assertTrue(exporter.start(tmpFile, sr, trimLeadMs = 0f))
+
+            val frames = 4096
+            val sigL = FloatArray(frames) { i -> kotlin.math.sin(2.0 * PI * 440.0 * i / sr).toFloat() * 0.7f + 0.1f }
+            val sigR = FloatArray(frames) { i -> kotlin.math.cos(2.0 * PI * 440.0 * i / sr).toFloat() * 0.7f }
+            ring.writeBlock(sigL, sigR, frames)
+            kotlinx.coroutines.delay(50)
+
+            val saved = exporter.stop()
+            assertTrue("Exporter should return saved WAV file", saved != null)
+            val decoded = Wav24Exporter.decodeWavMono(saved!!.readBytes())
+            assertTrue("Decoded frames must be >= 2048", decoded.samples.size >= 2048)
+            assertTrue("First sample must be faded near zero to prevent start click (${decoded.samples.first()})",
+                abs(decoded.samples.first()) < 0.01f)
+            assertTrue("Last sample must be faded near zero to prevent end click (${decoded.samples.last()})",
+                abs(decoded.samples.last()) < 0.01f)
+            val midPeak = decoded.samples.slice(1000 until 2000).maxOf { abs(it) }
+            assertTrue("Middle audio must remain full level (midPeak=$midPeak)", midPeak > 0.35f)
+        } finally {
+            tmpFile.delete()
+        }
+    }
 }

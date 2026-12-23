@@ -16,18 +16,54 @@ class AuraBusProcessor extends AudioWorkletProcessor {
     this.crushCounter = 0;
     this.holdL = 0;
     this.holdR = 0;
-    this.recBuffersL = [];
-    this.recBuffersR = [];
+    // DC blocker state (eliminates asymmetry clicks from drive/waveshaper)
+    this.dcX1L = 0; this.dcY1L = 0;
+    this.dcX1R = 0; this.dcY1R = 0;
+    // Click-free pooled recording (reduces allocations by 32x)
+    this.chunkSize = 4096;
+    this.recBufL = new Float32Array(this.chunkSize);
+    this.recBufR = new Float32Array(this.chunkSize);
+    this.recPos = 0;
+    this.recState = 'idle'; // idle | active | fadingOut
+    this.recFade = 0;
+    this.recFadeStepIn = 1 / Math.max(64, Math.round(sampleRate * 0.006));
+    this.recFadeStepOut = 1 / Math.max(64, Math.round(sampleRate * 0.010));
     this.port.onmessage = (e) => {
-      if (e.data && e.data.cmd === 'flush') {
-        this.port.postMessage({ cmd: 'audioData', l: this.recBuffersL, r: this.recBuffersR });
-        this.recBuffersL = [];
-        this.recBuffersR = [];
-      } else if (e.data && e.data.cmd === 'clear') {
-        this.recBuffersL = [];
-        this.recBuffersR = [];
+      const cmd = e.data && e.data.cmd;
+      if (cmd === 'start') {
+        this.recPos = 0;
+        this.recFade = 0;
+        this.recState = 'active';
+      } else if (cmd === 'stop' || cmd === 'flush') {
+        if (this.recState === 'active') {
+          this.recState = 'fadingOut';
+        } else if (this.recState === 'idle') {
+          this._flushChunk(true);
+        }
+      } else if (cmd === 'clear') {
+        this.recPos = 0;
+        this.recFade = 0;
+        this.recState = 'idle';
       }
     };
+  }
+  _flushChunk(isDone) {
+    if (this.recPos > 0) {
+      const outL = this.recBufL.subarray(0, this.recPos);
+      const outR = this.recBufR.subarray(0, this.recPos);
+      // Copy slice if partial so transferred buffer matches exact length
+      const sendL = this.recPos === this.chunkSize ? this.recBufL : new Float32Array(outL);
+      const sendR = this.recPos === this.chunkSize ? this.recBufR : new Float32Array(outR);
+      this.port.postMessage({ cmd: 'chunk', l: sendL, r: sendR }, [sendL.buffer, sendR.buffer]);
+      if (this.recPos === this.chunkSize) {
+        this.recBufL = new Float32Array(this.chunkSize);
+        this.recBufR = new Float32Array(this.chunkSize);
+      }
+      this.recPos = 0;
+    }
+    if (isDone) {
+      this.port.postMessage({ cmd: 'done' });
+    }
   }
   fastTanh(x) {
     if (x < -3) return -1;
@@ -52,16 +88,27 @@ class AuraBusProcessor extends AudioWorkletProcessor {
     const stepHold = 1 + crushAmt * 14;
     const levels = Math.pow(2, 12 - crushAmt * 8.5);
     const invLevels = 1 / levels;
-    const isRec = parameters.recording[0] > 0.5;
+    const paramRec = parameters.recording[0] > 0.5;
+
+    // Fallback sync if caller only toggles AudioParam 'recording'
+    if (paramRec && this.recState === 'idle') {
+      this.recPos = 0;
+      this.recFade = 0;
+      this.recState = 'active';
+    } else if (!paramRec && this.recState === 'active') {
+      this.recState = 'fadingOut';
+    }
 
     for (let i = 0; i < inL.length; i++) {
       let l = inL[i];
       let r = inR[i];
+      if (!Number.isFinite(l)) l = 0;
+      if (!Number.isFinite(r)) r = 0;
       if (gateOn) {
         const pk = Math.max(Math.abs(l), Math.abs(r));
         this.gateEnv = pk > this.gateEnv ? 0.99 * this.gateEnv + 0.01 * pk : 0.999 * this.gateEnv + 0.001 * pk;
         const target = this.gateEnv >= threshLin ? 1 : (this.gateEnv <= threshLin * 0.7 ? 0 : this.gateGain);
-        this.gateGain += (target - this.gateGain) * 0.01;
+        this.gateGain += (target - this.gateGain) * 0.006;
         l *= this.gateGain;
         r *= this.gateGain;
       }
@@ -75,12 +122,31 @@ class AuraBusProcessor extends AudioWorkletProcessor {
         l = this.holdL;
         r = this.holdR;
       }
-      outL[i] = this.fastTanh(l * drive) * driveComp * 0.95;
-      outR[i] = this.fastTanh(r * drive) * driveComp * 0.95;
-    }
-    if (isRec) {
-      this.recBuffersL.push(new Float32Array(outL));
-      this.recBuffersR.push(new Float32Array(outR));
+      let ol = this.fastTanh(l * drive) * driveComp * 0.95;
+      let or = this.fastTanh(r * drive) * driveComp * 0.95;
+      // 1-pole DC blocker (~5 Hz) prevents DC offset pops
+      const yL = ol - this.dcX1L + 0.9992 * this.dcY1L; this.dcX1L = ol; this.dcY1L = yL;
+      const yR = or - this.dcX1R + 0.9992 * this.dcY1R; this.dcX1R = or; this.dcY1R = yR;
+      outL[i] = yL;
+      outR[i] = yR;
+
+      if (this.recState !== 'idle') {
+        if (this.recState === 'active') {
+          this.recFade = Math.min(1, this.recFade + this.recFadeStepIn);
+        } else if (this.recState === 'fadingOut') {
+          this.recFade = Math.max(0, this.recFade - this.recFadeStepOut);
+        }
+        this.recBufL[this.recPos] = yL * this.recFade;
+        this.recBufR[this.recPos] = yR * this.recFade;
+        this.recPos++;
+        if (this.recPos >= this.chunkSize) {
+          this._flushChunk(false);
+        }
+        if (this.recState === 'fadingOut' && this.recFade <= 0) {
+          this._flushChunk(true);
+          this.recState = 'idle';
+        }
+      }
     }
     return true;
   }

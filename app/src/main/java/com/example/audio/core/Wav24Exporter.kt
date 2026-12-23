@@ -37,12 +37,44 @@ class Wav24Exporter(
         destFile.parentFile?.mkdirs()
 
         var framesToSkip = ((trimLeadMs.coerceIn(0f, 200f) / 1000f) * sampleRate).toInt()
+        val fadeInFrames = maxOf(64, (sampleRate * 0.006f).toInt())
+        val fadeOutFrames = maxOf(128, (sampleRate * 0.012f).toInt())
+        var writtenForFadeIn = 0L
+        var dcX1L = 0f
+        var dcY1L = 0f
+        var dcX1R = 0f
+        var dcY1R = 0f
+
         isRecording.set(true)
         writerJob = scope.launch(Dispatchers.IO) {
             val tmpL = FloatArray(2048)
             val tmpR = FloatArray(2048)
             val byteBuf = ByteArray(2048 * 6)
-            BufferedOutputStream(FileOutputStream(destFile), 32768).use { bos ->
+            fun processAndWrite(bos: BufferedOutputStream, count: Int) {
+                for (i in 0 until count) {
+                    var l = tmpL[i]
+                    var r = tmpR[i]
+                    if (!l.isFinite()) l = 0f
+                    if (!r.isFinite()) r = 0f
+                    // 1-pole DC blocker (~5 Hz) prevents asymmetric saturation pops
+                    val yl = l - dcX1L + 0.9992f * dcY1L
+                    dcX1L = l; dcY1L = yl
+                    val yr = r - dcX1R + 0.9992f * dcY1R
+                    dcX1R = r; dcY1R = yr
+                    // Smooth 6ms raised-cosine fade-in prevents start-of-recording clicks
+                    val g = if (writtenForFadeIn < fadeInFrames) {
+                        val t = writtenForFadeIn.toFloat() / fadeInFrames.toFloat()
+                        0.5f - 0.5f * kotlin.math.cos(t * Math.PI.toFloat())
+                    } else 1f
+                    tmpL[i] = yl * g
+                    tmpR[i] = yr * g
+                    writtenForFadeIn++
+                }
+                encode24BitFrames(tmpL, tmpR, count, byteBuf)
+                bos.write(byteBuf, 0, count * 6)
+                totalFramesWritten += count
+            }
+            BufferedOutputStream(FileOutputStream(destFile), 65536).use { bos ->
                 // Write placeholder 44-byte WAV header
                 bos.write(buildWavHeader(sampleRate, 0L))
                 while (isActive && isRecording.get()) {
@@ -57,28 +89,23 @@ class Wav24Exporter(
                                 tmpR[i] = tmpR[i + framesToSkip]
                             }
                             framesToSkip = 0
-                            encode24BitFrames(tmpL, tmpR, remain, byteBuf)
-                            bos.write(byteBuf, 0, remain * 6)
-                            totalFramesWritten += remain
+                            processAndWrite(bos, remain)
                         } else {
-                            encode24BitFrames(tmpL, tmpR, read, byteBuf)
-                            bos.write(byteBuf, 0, read * 6)
-                            totalFramesWritten += read
+                            processAndWrite(bos, read)
                         }
                     } else {
-                        delay(8)
+                        delay(4)
                     }
                 }
                 // Drain remaining frames after stop
                 while (true) {
                     val read = ringBuffer.readBlock(tmpL, tmpR, 2048)
                     if (read <= 0) break
-                    encode24BitFrames(tmpL, tmpR, read, byteBuf)
-                    bos.write(byteBuf, 0, read * 6)
-                    totalFramesWritten += read
+                    processAndWrite(bos, read)
                 }
                 bos.flush()
             }
+            applyTailFadeOut24Bit(destFile, totalFramesWritten, fadeOutFrames)
             patchWavHeaderSizes(destFile, sampleRate, totalFramesWritten)
         }
         return true
@@ -98,14 +125,45 @@ class Wav24Exporter(
         for (i in 0 until count) {
             val lv = DspMath.clamp(l[i], -1f, 1f)
             val rv = DspMath.clamp(r[i], -1f, 1f)
-            val li = (lv * max24).toInt()
-            val ri = (rv * max24).toInt()
+            val li = kotlin.math.round(lv * max24).toInt().coerceIn(-8388607, 8388607)
+            val ri = kotlin.math.round(rv * max24).toInt().coerceIn(-8388607, 8388607)
             out[pos++] = (li and 0xFF).toByte()
             out[pos++] = ((li shr 8) and 0xFF).toByte()
             out[pos++] = ((li shr 16) and 0xFF).toByte()
             out[pos++] = (ri and 0xFF).toByte()
             out[pos++] = ((ri shr 8) and 0xFF).toByte()
             out[pos++] = ((ri shr 16) and 0xFF).toByte()
+        }
+    }
+
+    private fun applyTailFadeOut24Bit(file: File, totalFrames: Long, fadeFrames: Int) {
+        if (!file.exists() || totalFrames <= 0L || fadeFrames <= 0) return
+        val framesToFade = minOf(totalFrames, fadeFrames.toLong()).toInt()
+        if (framesToFade <= 1) return
+        val byteLen = framesToFade * 6
+        val startOffset = 44L + (totalFrames - framesToFade) * 6L
+        val buf = ByteArray(byteLen)
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.seek(startOffset)
+            raf.readFully(buf)
+            for (i in 0 until framesToFade) {
+                val t = i.toFloat() / (framesToFade - 1).toFloat()
+                val gain = 0.5f + 0.5f * kotlin.math.cos(t * Math.PI.toFloat())
+                val base = i * 6
+                for (ch in 0..1) {
+                    val off = base + ch * 3
+                    val b0 = buf[off].toInt() and 0xFF
+                    val b1 = buf[off + 1].toInt() and 0xFF
+                    val b2 = buf[off + 2].toInt()
+                    val sample = (b2 shl 16) or (b1 shl 8) or b0
+                    val faded = kotlin.math.round(sample * gain).toInt().coerceIn(-8388607, 8388607)
+                    buf[off] = (faded and 0xFF).toByte()
+                    buf[off + 1] = ((faded shr 8) and 0xFF).toByte()
+                    buf[off + 2] = ((faded shr 16) and 0xFF).toByte()
+                }
+            }
+            raf.seek(startOffset)
+            raf.write(buf)
         }
     }
 

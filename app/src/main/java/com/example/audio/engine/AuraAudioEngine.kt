@@ -34,7 +34,7 @@ import kotlin.math.min
 class AuraAudioEngine(context: Context) {
 
     val commandQueue = LockFreeCommandQueue(1024)
-    val recordRingBuffer = StereoFloatRingBuffer(65536)
+    val recordRingBuffer = StereoFloatRingBuffer(131072)
     val sf2BankManager = Sf2BankManager(maxBudgetBytes = 64L * 1024L * 1024L)
     val wavetableBank = WavetableBank()
 
